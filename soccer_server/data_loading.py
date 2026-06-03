@@ -9,8 +9,10 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from collect_data.config import SEASON_TOTAL_LEAGUE
 from collect_data.storage import get_backend
 from soccer_server import db
+from soccer_server.position_config import PositionCode, pos_column_matches_code
 
 
 def _parse_age(v: object) -> float:
@@ -29,7 +31,7 @@ def _safe(v: Any) -> Any:
         return int(v)
     if isinstance(v, np.floating):
         f = float(v)
-        return None if math.isnan(f) else round(f, 3)
+        return None if math.isnan(f) else round(f, 1)
     if isinstance(v, np.bool_):
         return bool(v)
     return v
@@ -55,12 +57,12 @@ def suggest_similar_players(
     df: pd.DataFrame,
     query: str,
     n: int = 6,
-) -> list[str]:
+) -> list[dict[str, Any]]:
     """
-    Return up to ``n`` player names similar to ``query``.
+    Return up to ``n`` player suggestions similar to ``query``.
 
-    Combines token overlap (fixes reversed names like Heung-Min Son vs Son Heung-Min)
-    with rapidfuzz WRatio on unique names in ``df``.
+    Each item includes ``name``, ``team``, and ``league`` (from the latest season row).
+    Combines token overlap with rapidfuzz WRatio on unique names in ``df``.
     """
     if df.empty or not str(query).strip():
         return []
@@ -101,7 +103,56 @@ def suggest_similar_players(
                 scores[name] = max(scores.get(name, 0.0), 70.0)
 
     ranked = sorted(scores.items(), key=lambda item: (-item[1], item[0]))
-    return [name for name, _ in ranked[:n]]
+    out: list[dict[str, Any]] = []
+    for name, _ in ranked[:n]:
+        sub = df[df["player"].astype(str) == name]
+        if sub.empty:
+            out.append({"name": name, "team": None, "league": None})
+            continue
+        row = sub.sort_values("season", ascending=False).iloc[0]
+        out.append(
+            {
+                "name": name,
+                "team": row.get("team"),
+                "league": row.get("league"),
+                "pos": row.get("pos") if "pos" in row.index else None,
+            }
+        )
+    return out
+
+
+def is_valid_sort_value(v: Any) -> bool:
+    """Exclude missing sentinels (-1) and nulls from ranking."""
+    if v is None or (isinstance(v, float) and math.isnan(v)):
+        return False
+    try:
+        if float(v) == -1:
+            return False
+    except (TypeError, ValueError):
+        return True
+    return True
+
+
+def collapse_player_results(results: pd.DataFrame, *, breakdown: bool) -> pd.DataFrame:
+    """
+  Default: one row per query — latest season's ``All Competitions`` row when present.
+  With ``breakdown=true``, return all competition rows (newest season first).
+    """
+    if breakdown or results.empty:
+        return results.sort_values(["season", "league"], ascending=[False, True])
+    latest_season = results.sort_values("season", ascending=False)["season"].iloc[0]
+    season_rows = results[results["season"] == latest_season]
+    if "league" in season_rows.columns and (season_rows["league"] == SEASON_TOTAL_LEAGUE).any():
+        return season_rows[season_rows["league"] == SEASON_TOTAL_LEAGUE].head(1)
+    return season_rows.head(1)
+
+
+def filter_by_position_code(df: pd.DataFrame, code: PositionCode) -> pd.DataFrame:
+    """Filter unified rows whose ``pos`` matches the broad F/M/D/GK bucket."""
+    if df.empty or "pos" not in df.columns:
+        return df
+    mask = df["pos"].apply(lambda p: pos_column_matches_code(p, code))
+    return df[mask]
 
 
 def _filter(
