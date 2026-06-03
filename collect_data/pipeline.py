@@ -6,6 +6,7 @@ import argparse
 
 from collect_data.config import SEASONS
 from collect_data.build.unified import build_unified
+from collect_data.build.unified_matches import build_unified_matches
 from collect_data.collectors.capology import collect_capology
 from collect_data.collectors.clubelo import collect_clubelo
 from collect_data.collectors.sofascore import collect_sofascore
@@ -226,6 +227,8 @@ def main() -> None:
     if not supplementary_only:
         print("── Building unified Parquet ─────────────────────────────────────────")
         build_unified(export_csv=args.export_csv)
+        print("── Building unified match parquets ─────────────────────────────────")
+        build_unified_matches()
     else:
         print(f"── Skipping unified rebuild (supplementary data only: {active_only}) ──")
         print("   Run: python3 -m collect_data --rebuild-only  to merge into unified table")

@@ -222,6 +222,14 @@ _RAW_FAMILIES: list[tuple[str, str]] = [
     ("sofascore_heatmaps", "raw/sofascore_heatmaps__*.parquet"),
 ]
 
+# Built match-level unified parquets (not under raw/).
+_MATCH_UNIFIED_ARTIFACTS: list[tuple[str, str]] = [
+    ("unified_player_match", "unified_player_match_stats.parquet"),
+    ("unified_team_match", "unified_team_match_stats.parquet"),
+    ("unified_team_season", "unified_team_season_stats.parquet"),
+    ("unified_match_shots", "unified_match_shots.parquet"),
+]
+
 
 def _register_raw_views(con: duckdb.DuckDBPyConnection, data_dir: Path | None) -> None:
     """Register one view per raw parquet family (local paths or R2 URIs)."""
@@ -267,6 +275,23 @@ def _register_unified(con: duckdb.DuckDBPyConnection, data_dir: Path | None) -> 
         FROM unified u
         """
     )
+
+
+def _register_unified_matches(con: duckdb.DuckDBPyConnection, data_dir: Path | None) -> None:
+    """Register built match-level unified parquets (PR2 data foundation)."""
+    be = get_backend()
+    for view_name, rel_path in _MATCH_UNIFIED_ARTIFACTS:
+        if be.exists_rel(rel_path):
+            path = _parquet_path(data_dir, rel_path)
+            con.execute(
+                f"CREATE OR REPLACE VIEW {view_name} AS "
+                f"SELECT * FROM read_parquet('{path}')"
+            )
+        else:
+            con.execute(
+                f"CREATE OR REPLACE VIEW {view_name} AS SELECT 1 WHERE false"
+            )
+            log.debug("View %s: empty (no %s)", view_name, rel_path)
 
 
 def _sofascore_team_stats_is_long(con: duckdb.DuckDBPyConnection) -> bool:
@@ -912,6 +937,7 @@ def init_db(*, force: bool = False) -> duckdb.DuckDBPyConnection:
 
         _register_raw_views(_conn, data_dir)
         _register_unified(_conn, data_dir)
+        _register_unified_matches(_conn, data_dir)
         _register_aggregate_views(_conn)
         _initialized = True
         return _conn
