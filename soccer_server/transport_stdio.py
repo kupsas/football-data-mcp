@@ -10,6 +10,7 @@ import sys
 from soccer_server import db
 from soccer_server.cache import get_unified
 from soccer_server.registry import TOOLS
+from soccer_server.vocabulary import MCP_INSTRUCTIONS
 
 log = logging.getLogger(__name__)
 
@@ -64,7 +65,8 @@ def handle_request(req: dict):
             {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "soccer-data", "version": "3.2"},
+                "serverInfo": {"name": "soccer-data", "version": "3.4"},
+                "instructions": MCP_INSTRUCTIONS,
             },
         )
 

@@ -129,6 +129,14 @@ _EMPTY_VIEW_SQL: dict[str, str] = {
                CAST(NULL AS VARCHAR) AS season
         WHERE false
     """,
+    "sofascore_match_info": """
+        SELECT CAST(NULL AS BIGINT) AS match_id,
+               CAST(NULL AS VARCHAR) AS home_team, CAST(NULL AS VARCHAR) AS away_team,
+               CAST(NULL AS VARCHAR) AS match_date, CAST(NULL AS VARCHAR) AS round,
+               CAST(NULL AS INTEGER) AS home_score, CAST(NULL AS INTEGER) AS away_score,
+               CAST(NULL AS VARCHAR) AS league, CAST(NULL AS VARCHAR) AS season
+        WHERE false
+    """,
     "sofascore_match_shots": """
         SELECT CAST(NULL AS BIGINT) AS match_id, CAST(NULL AS BIGINT) AS player_id,
                CAST(NULL AS VARCHAR) AS player_name, CAST(NULL AS BOOLEAN) AS is_home,
@@ -197,6 +205,7 @@ _RAW_FAMILIES: list[tuple[str, str]] = [
     ("sofascore_match_shots", "raw/sofascore_match_shots__*.parquet"),
     ("sofascore_match_team_stats", "raw/sofascore_match_team_stats__*.parquet"),
     ("sofascore_match_momentum", "raw/sofascore_match_momentum__*.parquet"),
+    ("sofascore_match_info", "raw/sofascore_match_info__*.parquet"),
     ("sofascore_season", "raw/sofascore__*.parquet"),
     ("understat_rosters", "raw/understat_rosters__*.parquet"),
     ("understat_match_shots", "raw/understat_match_shots__*.parquet"),
@@ -211,6 +220,14 @@ _RAW_FAMILIES: list[tuple[str, str]] = [
     ("eafc_attributes", "raw/eafc__*.parquet"),
     ("sofascore_avg_positions", "raw/sofascore_avg_positions__*.parquet"),
     ("sofascore_heatmaps", "raw/sofascore_heatmaps__*.parquet"),
+]
+
+# Built match-level unified parquets (not under raw/).
+_MATCH_UNIFIED_ARTIFACTS: list[tuple[str, str]] = [
+    ("unified_player_match", "unified_player_match_stats.parquet"),
+    ("unified_team_match", "unified_team_match_stats.parquet"),
+    ("unified_team_season", "unified_team_season_stats.parquet"),
+    ("unified_match_shots", "unified_match_shots.parquet"),
 ]
 
 
@@ -258,6 +275,23 @@ def _register_unified(con: duckdb.DuckDBPyConnection, data_dir: Path | None) -> 
         FROM unified u
         """
     )
+
+
+def _register_unified_matches(con: duckdb.DuckDBPyConnection, data_dir: Path | None) -> None:
+    """Register built match-level unified parquets (PR2 data foundation)."""
+    be = get_backend()
+    for view_name, rel_path in _MATCH_UNIFIED_ARTIFACTS:
+        if be.exists_rel(rel_path):
+            path = _parquet_path(data_dir, rel_path)
+            con.execute(
+                f"CREATE OR REPLACE VIEW {view_name} AS "
+                f"SELECT * FROM read_parquet('{path}')"
+            )
+        else:
+            con.execute(
+                f"CREATE OR REPLACE VIEW {view_name} AS SELECT 1 WHERE false"
+            )
+            log.debug("View %s: empty (no %s)", view_name, rel_path)
 
 
 def _sofascore_team_stats_is_long(con: duckdb.DuckDBPyConnection) -> bool:
@@ -903,6 +937,7 @@ def init_db(*, force: bool = False) -> duckdb.DuckDBPyConnection:
 
         _register_raw_views(_conn, data_dir)
         _register_unified(_conn, data_dir)
+        _register_unified_matches(_conn, data_dir)
         _register_aggregate_views(_conn)
         _initialized = True
         return _conn

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from typing import Any
 
-import numpy as np
 import pandas as pd
 
 from collect_data.storage import freshness_summary, get_backend, manifest_summary
@@ -13,10 +12,29 @@ from soccer_server.cache import get_unified
 from soccer_server.data_loading import (
     _clubelo_team_context,
     _filter,
-    _resolve_sofascore_match_id,
     _row_to_dict,
     _safe,
+    collapse_player_results,
+    collapse_team_season_results,
+    filter_by_position_code,
+    is_valid_sort_value,
+    resolve_unified_match_id,
     suggest_similar_players,
+)
+from soccer_server.output_schema import (
+    eafc_grouped,
+    serialize_eafc_row,
+    serialize_player_match_row,
+    serialize_player_row,
+    serialize_shot_row,
+    serialize_team_match_row,
+    serialize_team_season_row,
+)
+from soccer_server.position_config import (
+    default_sort,
+    headline_stats,
+    position_code_from_row,
+    resolve_position,
 )
 from soccer_server.errors import (
     generic_error,
@@ -44,71 +62,26 @@ def tool_get_player(args: dict) -> dict:
     season = args.get("season")
     league = args.get("league")
     team = args.get("team")
-    full_stats = args.get("full_stats", True)
+    breakdown = bool(args.get("breakdown", False))
 
     results = _filter(df, player=name, season=season, league=league, team=team)
     if results.empty:
         return _player_not_found("player", name, df)
 
     results = results.sort_values("season", ascending=False)
+    collapsed = collapse_player_results(results, breakdown=breakdown)
+    players = [serialize_player_row(row) for _, row in collapsed.iterrows()]
 
-    summary_cols = [
-        c
-        for c in [
-            "player",
-            "team",
-            "league",
-            "season",
-            "pos",
-            "age",
-            "nation",
-            "goals",
-            "assists",
-            "xg",
-            "xag",
-            "xg_source",
-            "xag_source",
-            "npxg",
-            "minutes",
-            "games",
-            "sofascore_rating",
-            "market_value_eur",
-            "contract_expiration",
-        ]
-        if c in results.columns
-    ]
-
-    if len(results) > 5 and not full_stats:
-        rows_out = []
-        for _, row in results[summary_cols].head(10).iterrows():
-            d = _row_to_dict(row)
-            ce = _clubelo_team_context(str(row["team"]) if "team" in row.index else None)
-            if ce:
-                d.update(ce)
-            rows_out.append(d)
-        return {
-            "count": len(results),
-            "note": "Multiple results. Narrow with season/league/team or set full_stats=true.",
-            "players": rows_out,
-        }
-
-    players = []
-    for _, row in results.head(5).iterrows():
-        d = _row_to_dict(row) if full_stats else _row_to_dict(row[summary_cols])
-        team_nm = row.get("team") if "team" in row.index else None
-        ce = _clubelo_team_context(str(team_nm) if team_nm is not None else None)
-        if ce:
-            d.update(ce)
-        players.append(d)
+    note = None
+    if breakdown and len(results) > len(collapsed):
+        note = "Per-competition breakdown. Omit breakdown for a single All Competitions row."
+    elif not breakdown and len(results) > 1:
+        note = "Collapsed to latest season All Competitions (or single row). Set breakdown=true for per-competition rows."
 
     return {
-        "count": len(results),
+        "count": len(players),
         "players": players,
-        "note": (
-            "Showing up to 5 rows. Specify season/league/team to filter."
-            if len(results) > 1
-            else None
-        ),
+        "note": note,
     }
 
 
@@ -117,82 +90,77 @@ def tool_scout_position(args: dict) -> dict:
     if df.empty:
         return no_data_error()
 
-    position = args.get("position", "FW")
+    position_raw = args.get("position", "F")
+    pos_code = resolve_position(str(position_raw))
+    if pos_code is None:
+        return invalid_param_value_error(
+            f"Unknown position {position_raw!r}. Use F, M, D, GK or aliases like forward, midfielder."
+        )
+
     league = args.get("league")
     season = args.get("season")
     sort_by = args.get("sort_by")
-    min_minutes = int(args.get("min_minutes", 900))
+    min_minutes = int(args.get("min_minutes", 270))
     max_age = args.get("max_age")
     max_value_eur = args.get("max_market_value_eur")
     limit = int(args.get("limit", 15))
 
-    results = _filter(df, position=position, league=league, season=season, min_minutes=min_minutes)
+    results = _filter(df, league=league, season=season, min_minutes=min_minutes)
+    results = filter_by_position_code(results, pos_code)
 
     if max_age and "age_num" in results.columns:
         results = results[results["age_num"].fillna(99) <= float(max_age)]
     if max_value_eur and "market_value_eur" in results.columns:
-        results = results[results["market_value_eur"].fillna(float("inf")) <= float(max_value_eur)]
+        mv = results["market_value_eur"]
+        valid_mv = mv.apply(is_valid_sort_value)
+        results = results[~valid_mv | (mv <= float(max_value_eur))]
 
     if results.empty:
         return generic_error("No players found for the given position and filters.")
 
     if not sort_by:
-        pos_up = position.upper()
-        if "GK" in pos_up:
-            sort_by = next(
-                (c for c in ["save_pct", "goals_against_per90", "clean_sheet_pct"] if c in results.columns),
-                None,
-            )
-        elif "CB" in pos_up or ("DF" in pos_up and "FW" not in pos_up and "MF" not in pos_up):
-            sort_by = next(
-                (c for c in ["tackles", "interceptions", "aerials_won_pct"] if c in results.columns),
-                None,
-            )
-        elif any(p in pos_up for p in ("MF", "DM", "CM")):
-            sort_by = next(
-                (c for c in ["progressive_passes", "key_passes", "xag"] if c in results.columns),
-                None,
-            )
+        sort_by = default_sort(pos_code)
+    if sort_by not in results.columns:
+        sort_by = next((c for c in headline_stats([pos_code]) if c in results.columns), None)
+
+    if sort_by and sort_by in results.columns:
+        sortable = results[results[sort_by].apply(is_valid_sort_value)]
+        if sortable.empty:
+            results = results.head(limit)
         else:
-            sort_by = next((c for c in ["goals", "xg", "xag"] if c in results.columns), None)
+            results = sortable.nlargest(limit, sort_by)
+    else:
+        results = results.head(limit)
 
-    if sort_by and sort_by not in results.columns:
-        candidates = [
-            c
-            for c in results.columns
-            if sort_by.lower() in c.lower() and results[c].dtype in (float, int, "float64", "int64")
-        ]
-        sort_by = candidates[0] if candidates else None
-
-    results = results.nlargest(limit, sort_by) if sort_by else results.head(limit)
-
-    base = ["player", "team", "league", "season", "pos", "age", "minutes"]
-    extra = [sort_by] if sort_by else []
-    extra += [
-        "goals",
-        "assists",
-        "xg",
-        "xag",
-        "npxg",
-        "sofascore_rating",
-        "market_value_eur",
-        "contract_expiration",
-    ]
-    seen: set[str] = set()
+    identity = ["player", "team", "league", "season", "pos"]
+    stat_cols = [c for c in headline_stats([pos_code]) if c in results.columns]
+    extra = ["market_value_eur", "contract_expiration"]
     show_cols: list[str] = []
-    for c in base + extra:
-        if c and c in results.columns and c not in seen:
+    seen: set[str] = set()
+    for c in identity + stat_cols + extra:
+        if c in results.columns and c not in seen:
             show_cols.append(c)
             seen.add(c)
 
     return {
-        "position": position,
+        "position": pos_code,
+        "position_query": position_raw,
         "sort_by": sort_by or "default",
         "league": league or "All",
         "season": season or "All",
         "count": len(results),
-        "players": [_row_to_dict(r) for _, r in results[show_cols].iterrows()],
+        "players": [serialize_player_row(r) for _, r in results[show_cols].iterrows()],
     }
+
+
+def _compare_subjects_from_args(args: dict) -> list[dict]:
+    """Normalize legacy ``names`` + global season vs per-subject ``subjects``."""
+    subjects = args.get("subjects")
+    if subjects:
+        return list(subjects)
+    names = args.get("names") or []
+    season = args.get("season")
+    return [{"name": n, "season": season} for n in names]
 
 
 def tool_compare_players(args: dict) -> dict:
@@ -200,376 +168,188 @@ def tool_compare_players(args: dict) -> dict:
     if df.empty:
         return no_data_error()
 
-    names = args.get("names", [])
-    season = args.get("season")
-    stats = args.get("stats") or [
-        "goals",
-        "assists",
-        "xg",
-        "xag",
-        "npxg",
-        "xg_overperformance",
-        "shots",
-        "key_passes",
-        "pass_completion_pct",
-        "progressive_passes",
-        "progressive_carries",
-        "tackles_won",
-        "interceptions",
-        "sca",
-        "gca",
-        "aerials_won_pct",
-        "sofascore_rating",
-        "minutes",
-        "games",
-        "market_value_eur",
-        "contract_expiration",
-    ]
+    subjects = _compare_subjects_from_args(args)
+    if not subjects:
+        return missing_param_error("subjects")
 
+    position_codes: list = []
     comparisons = []
-    for name in names:
-        results = _filter(df, player=name, season=season)
+
+    for sub in subjects:
+        name = sub.get("name") or sub.get("player")
+        if not name:
+            comparisons.append({"error_code": "INVALID_PARAM", "error": "Each subject needs a name."})
+            continue
+        results = _filter(
+            df,
+            player=name,
+            season=sub.get("season"),
+            league=sub.get("league"),
+            team=sub.get("team"),
+        )
         if results.empty:
             comparisons.append({"player": name, **_player_not_found("player", name, df)})
             continue
-        row = results.sort_values("season", ascending=False).iloc[0]
+        row = collapse_player_results(results.sort_values("season", ascending=False), breakdown=False).iloc[0]
+        code = position_code_from_row(row.get("pos"))
+        if code:
+            position_codes.append(code)
         d = {
             "player": row.get("player", name),
             "team": row.get("team"),
             "league": row.get("league"),
             "season": row.get("season"),
+            "pos": row.get("pos"),
         }
-        for stat in stats:
-            if stat in row.index:
-                d[stat] = _safe(row[stat])
         comparisons.append(d)
+
+    stat_cols = [c for c in headline_stats(position_codes) if c in df.columns]
+    stat_cols += [c for c in ("market_value_eur", "contract_expiration") if c in df.columns]
+
+    for i, sub in enumerate(subjects):
+        if i >= len(comparisons) or comparisons[i].get("error_code"):
+            continue
+        results = _filter(
+            df,
+            player=sub.get("name") or sub.get("player"),
+            season=sub.get("season"),
+            league=sub.get("league"),
+            team=sub.get("team"),
+        )
+        if results.empty:
+            continue
+        row = collapse_player_results(results.sort_values("season", ascending=False), breakdown=False).iloc[0]
+        for stat in stat_cols:
+            if stat in row.index:
+                comparisons[i][stat] = _safe(row[stat])
 
     return {"comparisons": comparisons}
 
 
-def tool_find_similar_players(args: dict) -> dict:
+def tool_get_eafc_player_attributes(args: dict) -> dict:
+    """EA FC (SoFIFA) attributes for one player — not season performance stats."""
     df = get_unified()
     if df.empty:
         return no_data_error()
 
     name = args.get("name", "")
-    season = args.get("season")
-    n_results = int(args.get("n", 10))
-    min_minutes = int(args.get("min_minutes", 900))
-    max_value_eur = args.get("max_market_value_eur")
-    same_league = bool(args.get("same_league", False))
-
-    target_rows = _filter(df, player=name, season=season)
-    if target_rows.empty:
+    team = args.get("team")
+    results = _filter(df, player=name, team=team)
+    if results.empty:
         return _player_not_found("player", name, df)
-    target = target_rows.sort_values("season", ascending=False).iloc[0]
 
-    preferred = [
-        "xg",
-        "npxg",
-        "xag",
-        "xg_chain",
-        "xg_buildup",
-        "shots",
-        "pass_completion_pct",
-        "progressive_passes",
-        "progressive_carries",
-        "tackles_won",
-        "interceptions",
-        "sca",
-        "gca",
-        "aerials_won_pct",
-        "key_passes",
-        "touches",
-    ]
-    exclude = {
-        "player",
-        "team",
-        "league",
-        "season",
-        "pos",
-        "age",
-        "nation",
-        "player_id",
-        "team_id",
-        "understat_id",
-        "tm_id",
-        "born",
-        "age_num",
-        "minutes",
-        "games",
-        "starts",
-        "ninety_s",
-        "market_value_eur",
-        "goals",
-        "assists",
-    }
-    stat_cols = [
-        c
-        for c in df.columns
-        if c not in exclude
-        and not c.startswith("_")
-        and df[c].dtype in (float, int, "float64", "int64")
-        and df[c].max() > 0
-    ]
-    stat_cols_use = [c for c in preferred if c in stat_cols]
-    stat_cols_use += [c for c in stat_cols if c not in stat_cols_use]
-    stat_cols_use = stat_cols_use[:15]
+    row = results.sort_values("season", ascending=False).iloc[0]
+    if pd.isna(row.get("eafc_overall_rating")) and pd.isna(row.get("eafc_id")):
+        return generic_error(
+            f"No EA FC attributes matched for {row.get('player', name)!r}.",
+            hint="Attributes are merged at build time from SoFIFA; not every player has a match.",
+        )
 
-    if not stat_cols_use:
-        return generic_error("No numeric stat columns found for comparison.")
-
-    pool = _filter(df, season=season, min_minutes=min_minutes)
-    if same_league and "league" in target.index:
-        pool = pool[pool["league"] == target["league"]]
-    pool = pool[~pool["_player_lower"].str.contains(name.lower(), na=False)]
-    if max_value_eur and "market_value_eur" in pool.columns:
-        pool = pool[pool["market_value_eur"].fillna(float("inf")) <= float(max_value_eur)]
-
-    target_vals = np.array([_safe(target.get(c, 0)) or 0 for c in stat_cols_use], dtype=float)
-    pool_vals = pool[stat_cols_use].fillna(0).values.astype(float)
-
-    stds = pool_vals.std(axis=0)
-    stds[stds == 0] = 1
-    target_norm = target_vals / stds
-    pool_norm = pool_vals / stds
-
-    a_norm = np.linalg.norm(target_norm)
-    if a_norm == 0:
-        return generic_error("Target player has no stat data for similarity calculation.")
-    b_norms = np.linalg.norm(pool_norm, axis=1)
-    b_norms[b_norms == 0] = 1
-    sims = (pool_norm @ target_norm) / (b_norms * a_norm)
-
-    pool = pool.copy()
-    pool["_similarity"] = sims
-    top = pool.nlargest(n_results, "_similarity")
-
-    cols = [
-        c
-        for c in [
-            "player",
-            "team",
-            "league",
-            "season",
-            "pos",
-            "goals",
-            "assists",
-            "xg",
-            "minutes",
-            "market_value_eur",
-            "_similarity",
-        ]
-        if c in top.columns
-    ]
-
+    flat = serialize_eafc_row(row)
     return {
-        "target": f"{target.get('player')} ({target.get('team')}, {target.get('season')})",
-        "similar_players": [_row_to_dict(r) for _, r in top[cols].iterrows()],
+        "player": row.get("player", name),
+        "team": row.get("team"),
+        "season": row.get("season"),
+        "attributes": eafc_grouped(flat),
+        "attributes_flat": flat,
     }
 
 
-def tool_get_league_table(args: dict) -> dict:
-    league = args.get("league", "")
-    season = args.get("season", "2024-2025")
-    split = args.get("split", "overall")
-
-    if split not in ("overall", "home", "away"):
-        split = "overall"
-
-    slug = f"{league.replace(' ', '_')}__{season.replace('-', '_')}"
-    be = get_backend()
-    rel = f"raw/understat_league_table__{slug}__{split}.parquet"
-    if not be.exists_rel(rel):
-        available = be.list_raw_glob("understat_league_table__*.parquet")
-        err = missing_source_error(
-            f"League table for {league!r} {season} ({split})",
-            "python -m collect_data --understat-tables-only",
-        )
-        err["available_files"] = available[:20]
-        return err
-
-    df = be.read_parquet_rel(rel)
-    return {
-        "league": league,
-        "season": season,
-        "split": split,
-        "table": [_row_to_dict(r) for _, r in df.iterrows()],
-    }
+def _unified_match_missing() -> dict:
+    return missing_source_error(
+        "Unified match data",
+        "python -m collect_data --rebuild-only (runs build_unified_matches)",
+    )
 
 
-def tool_get_match(args: dict) -> dict:
-    match_id = args.get("match_id")
-    include = args.get("include", "both")
-
-    if not match_id:
-        return missing_param_error("match_id")
-
-    mid = int(match_id)
-    result: dict = {"match_id": mid}
-
-    if not db.table_empty("understat_match_info"):
-        info_df = db.query(
-            "SELECT * FROM understat_match_info WHERE match_id = ?",
-            [mid],
-        )
-        if not info_df.empty:
-            result["match_info"] = _row_to_dict(info_df.iloc[0])
-
-    if include in ("shots", "both"):
-        if db.table_empty("understat_match_shots"):
-            result["shots"] = []
-        else:
-            shots_df = db.query(
-                "SELECT * FROM understat_match_shots WHERE match_id = ?",
-                [mid],
-            )
-            result["shots"] = [_row_to_dict(r) for _, r in shots_df.iterrows()]
-            result["shots_count"] = len(shots_df)
-
-    if include in ("rosters", "both"):
-        if db.table_empty("understat_rosters"):
-            result["rosters"] = []
-        else:
-            rosters_df = db.query(
-                "SELECT * FROM understat_rosters WHERE match_id = ?",
-                [mid],
-            )
-            result["rosters"] = [_row_to_dict(r) for _, r in rosters_df.iterrows()]
-            result["roster_count"] = len(rosters_df)
-
-    if not result.get("match_info") and not result.get("shots") and not result.get("rosters"):
-        return missing_source_error(
-            f"Understat match data for match_id {mid}",
-            "python -m collect_data --understat-matches-only",
-        )
-
-    return result
-
-
-def tool_get_sofascore_match(args: dict) -> dict:
-    """SofaScore match-level data (collect_data --sofascore-matches-only or full run)."""
+def _resolve_match_from_args(args: dict) -> tuple[int | None, str, dict | None]:
+    """Return (match_id, lookup_method, error_dict)."""
     user_mid = args.get("match_id")
     home_q = args.get("home_team")
     away_q = args.get("away_team")
     league_f = args.get("league")
     season_f = args.get("season")
-    include = (args.get("include") or "all").lower()
-    period = (args.get("period") or "ALL").upper()
-    limit = int(args.get("limit", 500))
 
     if user_mid is not None:
-        mid = int(user_mid)
-        lookup_method = "match_id"
-    else:
-        if not home_q or not away_q:
-            return missing_param_error("match_id or home_team+away_team")
-        resolved = _resolve_sofascore_match_id(str(home_q), str(away_q), league_f, season_f)
-        if resolved is None:
-            return missing_source_error(
-                f"SofaScore match for {home_q!r} vs {away_q!r}",
-                "python -m collect_data --sofascore-matches-only",
-            )
-        mid = resolved
-        lookup_method = "team_names"
-
-    out: dict = {"match_id": mid, "lookup_method": lookup_method}
-
-    if not db.table_empty("sofascore_match_team_stats"):
-        trows = db.query(
-            "SELECT * FROM sofascore_match_team_stats WHERE match_id = ?",
-            [mid],
+        return int(user_mid), "match_id", None
+    if not home_q or not away_q:
+        return None, "", missing_param_error("home_team and away_team (or match_id)")
+    resolved = resolve_unified_match_id(
+        str(home_q),
+        str(away_q),
+        league=league_f,
+        season=season_f,
+    )
+    if resolved is None:
+        return (
+            None,
+            "",
+            generic_error(
+                f"No match found for {home_q!r} vs {away_q!r}.",
+                hint="Check spelling, season, and league. Run collect_data if data is missing.",
+            ),
         )
-        if not trows.empty:
-            prow = trows[trows["period"].astype(str).str.upper() == period]
-            if prow.empty:
-                prow = trows[trows["period"].astype(str).str.upper() == "ALL"]
-            if not prow.empty:
-                r0 = prow.iloc[0]
-                out["home_team"] = r0.get("home_team")
-                out["away_team"] = r0.get("away_team")
-                out["league"] = r0.get("league")
-                out["season"] = r0.get("season")
+    return resolved, "team_names", None
 
-    want_all = include in ("all", "everything")
-    any_rows = False
 
-    if want_all or include == "shots":
-        if db.table_empty("sofascore_match_shots"):
-            out["shots"] = []
-            out["shots_count"] = 0
-        else:
-            sh = db.query(
-                "SELECT * FROM sofascore_match_shots WHERE match_id = ? LIMIT ?",
-                [mid, limit],
-            )
-            total = db.query_scalar(
-                "SELECT count(*) FROM sofascore_match_shots WHERE match_id = ?",
-                [mid],
-            )
-            out["shots_count"] = int(total or 0)
-            out["shots"] = [_row_to_dict(r) for _, r in sh.iterrows()]
-            if out["shots"]:
-                any_rows = True
+def _match_fixture_meta(mid: int) -> dict:
+    """Fixture header from unified_team_match (one row)."""
+    rows = db.query(
+        """
+        SELECT match_id, home_team, away_team, league, season, match_date, round,
+               home_score, away_score
+        FROM unified_team_match
+        WHERE match_id = ? AND upper(CAST(period AS VARCHAR)) = 'ALL'
+        LIMIT 1
+        """,
+        [mid],
+    )
+    if rows.empty:
+        return {"match_id": mid}
+    r = rows.iloc[0]
+    return {
+        "match_id": int(mid),
+        "home_team": r.get("home_team"),
+        "away_team": r.get("away_team"),
+        "league": r.get("league"),
+        "season": r.get("season"),
+        "match_date": r.get("match_date"),
+        "round": r.get("round"),
+        "home_score": _safe(r.get("home_score")),
+        "away_score": _safe(r.get("away_score")),
+    }
 
-    if want_all or include == "team_stats":
-        if db.table_empty("sofascore_match_team_stats"):
-            out["team_stats"] = []
-        else:
-            if period != "ALL":
-                tsub = db.query(
-                    """
-                    SELECT * FROM sofascore_match_team_stats
-                    WHERE match_id = ? AND upper(CAST(period AS VARCHAR)) = ?
-                    """,
-                    [mid, period],
-                )
-            else:
-                tsub = db.query(
-                    "SELECT * FROM sofascore_match_team_stats WHERE match_id = ?",
-                    [mid],
-                )
-            out["team_stats"] = [_row_to_dict(r) for _, r in tsub.iterrows()]
-            if out["team_stats"]:
-                any_rows = True
 
-    if want_all or include == "player_stats":
-        if db.table_empty("sofascore_match_player_stats"):
-            out["player_stats"] = []
-            out["player_stats_count"] = 0
-        else:
-            ps = db.query(
-                "SELECT * FROM sofascore_match_player_stats WHERE match_id = ? LIMIT ?",
-                [mid, limit],
-            )
-            total = db.query_scalar(
-                "SELECT count(*) FROM sofascore_match_player_stats WHERE match_id = ?",
-                [mid],
-            )
-            out["player_stats_count"] = int(total or 0)
-            out["player_stats"] = [_row_to_dict(r) for _, r in ps.iterrows()]
-            if out["player_stats"]:
-                any_rows = True
+def tool_get_match(args: dict) -> dict:
+    """Lean match overview: two curated team stat objects (ALL period)."""
+    if db.table_empty("unified_team_match"):
+        return _unified_match_missing()
 
-    if want_all or include == "momentum":
-        if db.table_empty("sofascore_match_momentum"):
-            out["momentum"] = []
-        else:
-            mm = db.query(
-                "SELECT * FROM sofascore_match_momentum WHERE match_id = ?",
-                [mid],
-            )
-            out["momentum"] = [_row_to_dict(r) for _, r in mm.iterrows()]
-            if out["momentum"]:
-                any_rows = True
+    mid, lookup_method, err = _resolve_match_from_args(args)
+    if err:
+        return err
+    assert mid is not None
 
-    if not any_rows:
-        return missing_source_error(
-            f"SofaScore match data for id {mid}",
-            "python -m collect_data --sofascore-matches-only",
-        )
+    trows = db.query(
+        """
+        SELECT * FROM unified_team_match
+        WHERE match_id = ? AND upper(CAST(period AS VARCHAR)) = 'ALL'
+        ORDER BY is_home DESC
+        """,
+        [mid],
+    )
+    if trows.empty:
+        return not_found_error("match stats", str(mid))
 
+    out = _match_fixture_meta(mid)
+    out["lookup_method"] = lookup_method
+    out["team_stats"] = [serialize_team_match_row(r) for _, r in trows.iterrows()]
     return out
+
+
+def tool_get_sofascore_match(args: dict) -> dict:
+    """Legacy alias — redirects to lean ``get_match`` (not registered on MCP)."""
+    return tool_get_match(args)
 
 
 def tool_get_club_elo(args: dict) -> dict:
@@ -586,7 +366,6 @@ def tool_get_club_elo(args: dict) -> dict:
         )
 
     out: dict = {"team_query": team, **ctx}
-    be = get_backend()
     if not db.table_empty("clubelo_fixtures"):
         try:
             tlow = f"%{team.lower()}%"
@@ -603,72 +382,68 @@ def tool_get_club_elo(args: dict) -> dict:
         except Exception as e:
             out["fixtures_error"] = str(e)
 
-    globs = be.list_raw_glob("clubelo__global__*.parquet")
-    if globs:
-        out["global_ratings_file"] = sorted(globs)[-1]
-
     return out
 
 
 def tool_get_player_history(args: dict) -> dict:
-    name = args.get("name", "")
+    """Legacy alias — use ``get_player_match_stats`` with a date/round window."""
     history_type = args.get("type", "form")
-    season = args.get("season")
-    league = args.get("league")
-    limit = int(args.get("limit", 50))
-
     if history_type != "form":
         return invalid_param_value_error(
-            "type must be 'form' (Understat per-match history). "
-            "Current Transfermarkt value and contract: use get_player."
+            "type must be 'form'. Current Transfermarkt value and contract: use get_player."
         )
+    return tool_get_player_match_stats(args)
 
-    if db.table_empty("understat_rosters"):
-        return missing_source_error(
-            "Understat roster (match-level) data",
-            "python -m collect_data --understat-matches-only",
-        )
 
-    base_clauses = ["lower(CAST(player AS VARCHAR)) LIKE ?"]
-    params: list = [f"%{name.lower()}%"]
-    if season:
-        base_clauses.append("season = ?")
-        params.append(season)
-    if league:
-        base_clauses.append("lower(league) LIKE ?")
-        params.append(f"%{league.lower()}%")
-    where_base = " AND ".join(base_clauses)
-    if db.table_empty("understat_match_info"):
-        player_rows = db.query(
-            f"SELECT * FROM understat_rosters WHERE {where_base}",
-            params,
-        )
-    else:
-        alias_clauses = [
-            c.replace("player", "r.player")
-            .replace("season", "r.season")
-            .replace("league", "r.league")
-            for c in base_clauses
-        ]
-        where_alias = " AND ".join(alias_clauses)
-        player_rows = db.query(
-            f"""
-            SELECT r.*, i.home_team, i.away_team, i.datetime, i.home_goals, i.away_goals
-            FROM understat_rosters r
-            LEFT JOIN understat_match_info i ON r.match_id = i.match_id
-            WHERE {where_alias}
-            """,
-            params,
-        )
-    if player_rows.empty:
-        return _player_not_found("match-level rows for player", name)
+def _compute_player_match_summary(rows: pd.DataFrame) -> dict:
+    """Server-side form aggregates over windowed match rows (§2.12)."""
+    if rows.empty:
+        return {}
+    ratings = pd.to_numeric(rows["rating"], errors="coerce").dropna()
+    ratings = ratings[ratings > 0]
+    goals = pd.to_numeric(rows.get("goals", pd.Series(dtype=float)), errors="coerce").fillna(0)
+    assists = pd.to_numeric(rows.get("assists", pd.Series(dtype=float)), errors="coerce").fillna(0)
+    xg = pd.to_numeric(rows.get("xg", pd.Series(dtype=float)), errors="coerce").fillna(0)
 
-    return {
-        "player": name,
-        "type": "form",
-        "records": len(player_rows),
-        "matches": [_row_to_dict(r) for _, r in player_rows.head(limit).iterrows()],
+    summary: dict = {
+        "matches": len(rows),
+        "goals": int(goals.sum()),
+        "assists": int(assists.sum()),
+        "xg": round(float(xg.sum()), 1),
     }
+    if not ratings.empty:
+        summary["avg_rating"] = round(float(ratings.mean()), 1)
+        summary["rating_std"] = round(float(ratings.std()), 2) if len(ratings) > 1 else 0.0
+        summary["matches_rated_7_plus"] = int((ratings >= 7).sum())
+    if "is_home" in rows.columns:
+        home = rows[rows["is_home"] == True]  # noqa: E712
+        away = rows[rows["is_home"] == False]  # noqa: E712
+        summary["home_matches"] = len(home)
+        summary["away_matches"] = len(away)
+    return summary
+
+
+def _player_match_window_clauses(args: dict) -> tuple[list[str], list[Any], dict | None]:
+    """Build SQL filters for unified_player_match window; error if window missing."""
+    match_days = args.get("match_days")
+    start_date = args.get("start_date")
+    end_date = args.get("end_date")
+    has_days = match_days is not None and len(match_days) > 0
+    has_range = bool(start_date and end_date)
+    if not has_days and not has_range:
+        return [], [], missing_param_error(
+            "match_days (array) or start_date + end_date — required to window match-level data"
+        )
+    clauses: list[str] = []
+    params: list[Any] = []
+    if has_days:
+        placeholders = ", ".join("?" for _ in match_days)
+        clauses.append(f"CAST(round AS VARCHAR) IN ({placeholders})")
+        params.extend([str(d) for d in match_days])
+    if has_range:
+        clauses.append("match_date >= ? AND match_date <= ?")
+        params.extend([str(start_date), str(end_date)])
+    return clauses, params, None
 
 
 def _coverage_pct(series: pd.Series) -> int:
@@ -702,6 +477,7 @@ def tool_data_status(args: dict) -> dict:
             be.list_raw_glob("sofascore_match_player_stats__*.parquet")
         ),
         "sofascore_match_momentum": len(be.list_raw_glob("sofascore_match_momentum__*.parquet")),
+        "sofascore_match_info": len(be.list_raw_glob("sofascore_match_info__*.parquet")),
         "clubelo_global": len(be.list_raw_glob("clubelo__global__*.parquet")),
         "clubelo_fixtures": len(be.list_raw_glob("clubelo__fixtures__*.parquet")),
         "transfermarkt_profiles": len(be.list_raw_glob("transfermarkt__*.parquet")),
@@ -771,22 +547,28 @@ def tool_data_status(args: dict) -> dict:
 
 
 def tool_get_player_match_log(args: dict) -> dict:
-    """Per-match SofaScore stats for one player (from player_match_log view)."""
+    """Legacy alias — use ``get_player_match_stats``."""
+    return tool_get_player_match_stats(args)
+
+
+def tool_get_player_match_stats(args: dict) -> dict:
+    """ONE player across a window of matches (player-centric, §2.9)."""
     name = args.get("name", "")
     if not name:
         return missing_param_error("name")
+    if db.table_empty("unified_player_match"):
+        return _unified_match_missing()
+
     season = args.get("season")
     league = args.get("league")
     team = args.get("team")
     limit = int(args.get("limit", 20))
-    home_only = args.get("home_only")
-    away_only = args.get("away_only")
+    include_summary = bool(args.get("include_summary", False))
+    summary_only = bool(args.get("summary_only", False))
 
-    if db.table_empty("player_match_log"):
-        return missing_source_error(
-            "SofaScore match-level player data",
-            "python -m collect_data --sofascore-matches-only",
-        )
+    window_clauses, window_params, win_err = _player_match_window_clauses(args)
+    if win_err:
+        return win_err
 
     clauses = ["lower(player_name) LIKE ?"]
     params: list[Any] = [f"%{name.lower()}%"]
@@ -799,28 +581,98 @@ def tool_get_player_match_log(args: dict) -> dict:
     if team:
         clauses.append("lower(team) LIKE ?")
         params.append(f"%{team.lower()}%")
-    if home_only:
-        clauses.append("is_home = true")
-    if away_only:
-        clauses.append("COALESCE(is_home, false) = false")
+    clauses.extend(window_clauses)
+    params.extend(window_params)
 
     rows = db.query(
         f"""
-        SELECT * FROM player_match_log
+        SELECT * FROM unified_player_match
         WHERE {' AND '.join(clauses)}
-        ORDER BY match_id DESC
+        ORDER BY match_date DESC NULLS LAST, match_id DESC
         LIMIT ?
         """,
         [*params, limit],
     )
     if rows.empty:
-        return _player_not_found("match log for player", name)
+        return _player_not_found("match stats for player", name)
 
-    return {
-        "player": name,
-        "matches_returned": len(rows),
-        "match_log": [_row_to_dict(r) for _, r in rows.iterrows()],
-    }
+    resolved_name = str(rows.iloc[0].get("player_name", name))
+    out: dict = {"player": resolved_name, "matches_returned": len(rows)}
+    if include_summary or summary_only:
+        out["summary"] = _compute_player_match_summary(rows)
+    if not summary_only:
+        out["matches"] = [serialize_player_match_row(r) for _, r in rows.iterrows()]
+    return out
+
+
+def tool_get_match_player_stats(args: dict) -> dict:
+    """ALL players in ONE match (match-centric, §2.19)."""
+    if db.table_empty("unified_player_match"):
+        return _unified_match_missing()
+
+    mid, lookup_method, err = _resolve_match_from_args(args)
+    if err:
+        return err
+    assert mid is not None
+
+    player_filter = args.get("player")
+    clauses = ["match_id = ?"]
+    params: list[Any] = [mid]
+    if player_filter:
+        clauses.append("lower(player_name) LIKE ?")
+        params.append(f"%{str(player_filter).lower()}%")
+
+    rows = db.query(
+        f"""
+        SELECT * FROM unified_player_match
+        WHERE {' AND '.join(clauses)}
+        ORDER BY minutes_played DESC NULLS LAST, rating DESC NULLS LAST
+        """,
+        params,
+    )
+    if rows.empty:
+        if player_filter:
+            return not_found_error("player in match", str(player_filter))
+        return not_found_error("player stats for match", str(mid))
+
+    out = _match_fixture_meta(mid)
+    out["lookup_method"] = lookup_method
+    out["players_returned"] = len(rows)
+    out["players"] = [serialize_player_match_row(r) for _, r in rows.iterrows()]
+    return out
+
+
+def tool_get_match_shots(args: dict) -> dict:
+    """Shot map for ONE match; optional ``player`` filter (§2.18)."""
+    if db.table_empty("unified_match_shots"):
+        return _unified_match_missing()
+
+    mid, lookup_method, err = _resolve_match_from_args(args)
+    if err:
+        return err
+    assert mid is not None
+
+    player_filter = args.get("player")
+    clauses = ["match_id = ?"]
+    params: list[Any] = [mid]
+    if player_filter:
+        clauses.append("lower(player_name) LIKE ?")
+        params.append(f"%{str(player_filter).lower()}%")
+
+    shots = db.query(
+        f"""
+        SELECT * FROM unified_match_shots
+        WHERE {' AND '.join(clauses)}
+        ORDER BY minute ASC NULLS LAST
+        """,
+        params,
+    )
+
+    out = _match_fixture_meta(mid)
+    out["lookup_method"] = lookup_method
+    out["shots_returned"] = len(shots)
+    out["shots"] = [serialize_shot_row(r) for _, r in shots.iterrows()]
+    return out
 
 
 def tool_get_player_form(args: dict) -> dict:
@@ -888,19 +740,29 @@ def tool_get_player_form(args: dict) -> dict:
     return out
 
 
+def _compare_team_subjects_from_args(args: dict) -> list[dict]:
+    subjects = args.get("subjects")
+    if subjects:
+        return list(subjects)
+    names = args.get("names") or []
+    season = args.get("season")
+    league = args.get("league")
+    return [{"team": n, "season": season, "league": league} for n in names]
+
+
 def tool_get_team_stats(args: dict) -> dict:
-    """Aggregated team season stats from SofaScore match team data."""
+    """Team season stats + standings from ``unified_team_season`` (§2.13)."""
     team = args.get("team", "")
     if not team:
         return missing_param_error("team")
     season = args.get("season")
     league = args.get("league")
-    limit = int(args.get("limit", 5))
+    breakdown = bool(args.get("breakdown", False))
 
-    if db.table_empty("team_season_stats"):
+    if db.table_empty("unified_team_season"):
         return missing_source_error(
-            "Team season aggregates (SofaScore match team stats)",
-            "python -m collect_data --sofascore-matches-only",
+            "Unified team season stats",
+            "python -m collect_data --rebuild-only",
         )
 
     clauses = ["lower(team) LIKE ?"]
@@ -914,20 +776,20 @@ def tool_get_team_stats(args: dict) -> dict:
 
     rows = db.query(
         f"""
-        SELECT * FROM team_season_stats
+        SELECT * FROM unified_team_season
         WHERE {' AND '.join(clauses)}
         ORDER BY season DESC, matches DESC
-        LIMIT ?
         """,
-        [*params, limit],
+        params,
     )
     if rows.empty:
         return not_found_error("team stats for", team)
 
-    # Attach ClubElo context when available
+    collapsed = collapse_team_season_results(rows, breakdown=breakdown)
     result: dict = {
         "team_query": team,
-        "stats": [_row_to_dict(r) for _, r in rows.iterrows()],
+        "count": len(collapsed),
+        "stats": [serialize_team_season_row(r) for _, r in collapsed.iterrows()],
     }
     ce = _clubelo_team_context(team)
     if ce:
@@ -936,153 +798,69 @@ def tool_get_team_stats(args: dict) -> dict:
 
 
 def tool_compare_teams(args: dict) -> dict:
-    """Side-by-side team season aggregates for two or more clubs."""
-    names = args.get("names", [])
-    if not names or len(names) < 2:
-        return missing_param_error("names (list of at least 2 team names)")
-    season = args.get("season")
-    league = args.get("league")
+    """Side-by-side team season blocks; each subject may use a different season (§2.14)."""
+    subjects = _compare_team_subjects_from_args(args)
+    if len(subjects) < 2:
+        return missing_param_error("subjects (at least 2) or names (legacy)")
 
-    if db.table_empty("team_season_stats"):
+    if db.table_empty("unified_team_season"):
         return missing_source_error(
-            "Team season aggregates",
-            "python -m collect_data --sofascore-matches-only",
+            "Unified team season stats",
+            "python -m collect_data --rebuild-only",
         )
 
     comparisons = []
-    for team_name in names:
+    for sub in subjects:
+        team_name = sub.get("team") or sub.get("name")
+        if not team_name:
+            comparisons.append({"error_code": "INVALID_PARAM", "error": "Each subject needs a team."})
+            continue
         clauses = ["lower(team) LIKE ?"]
         params: list[Any] = [f"%{str(team_name).lower()}%"]
-        if season:
+        if sub.get("season"):
             clauses.append("season = ?")
-            params.append(season)
-        if league:
+            params.append(sub["season"])
+        if sub.get("league"):
             clauses.append("lower(league) LIKE ?")
-            params.append(f"%{league.lower()}%")
+            params.append(f"%{str(sub['league']).lower()}%")
         hit = db.query(
             f"""
-            SELECT * FROM team_season_stats
+            SELECT * FROM unified_team_season
             WHERE {' AND '.join(clauses)}
             ORDER BY season DESC
-            LIMIT 1
             """,
             params,
         )
         if hit.empty:
-            comparisons.append({"team": team_name, **not_found_error("team", team_name)})
-        else:
-            row = hit.iloc[0]
-            d = _row_to_dict(row)
-            d["team_query"] = team_name
-            comparisons.append(d)
+            comparisons.append({"team_query": team_name, **not_found_error("team", team_name)})
+            continue
+        row = collapse_team_season_results(hit, breakdown=False).iloc[0]
+        d = serialize_team_season_row(row)
+        d["team_query"] = team_name
+        ce = _clubelo_team_context(str(team_name))
+        if ce:
+            d["clubelo"] = ce
+        comparisons.append(d)
 
     return {"comparisons": comparisons}
 
 
-def tool_search_matches(args: dict) -> dict:
-    """Search SofaScore matches by team, league, season; optional sort by total xG."""
-    team = args.get("team")
-    league = args.get("league")
-    season = args.get("season")
-    limit = int(args.get("limit", 20))
-    sort_by = (args.get("sort_by") or "xg_total").lower()
-
-    if db.table_empty("match_index"):
-        return missing_source_error(
-            "Match index (SofaScore team stats)",
-            "python -m collect_data --sofascore-matches-only",
-        )
-
-    clauses = ["1=1"]
-    params: list[Any] = []
-    if team:
-        t = f"%{team.lower()}%"
-        clauses.append("(lower(home_team) LIKE ? OR lower(away_team) LIKE ?)")
-        params.extend([t, t])
-    if league:
-        clauses.append("lower(league) LIKE ?")
-        params.append(f"%{league.lower()}%")
-    if season:
-        clauses.append("season = ?")
-        params.append(season)
-
-    order = "xg_home + xg_away DESC"
-    if sort_by == "shots":
-        order = "shots_home + shots_away DESC"
-    elif sort_by == "possession":
-        order = "GREATEST(possession_home, possession_away) DESC"
-
-    rows = db.query(
-        f"""
-        SELECT *,
-               COALESCE(xg_home, 0) + COALESCE(xg_away, 0) AS xg_total
-        FROM match_index
-        WHERE {' AND '.join(clauses)}
-        ORDER BY {order}
-        LIMIT ?
-        """,
-        [*params, limit],
-    )
-
-    return {
-        "count": len(rows),
-        "matches": [_row_to_dict(r) for _, r in rows.iterrows()],
-    }
-
-
 def tool_get_player_shot_map(args: dict) -> dict:
-    """Shot locations and metadata for a player (SofaScore match shots)."""
-    name = args.get("name", "")
-    if not name:
-        return missing_param_error("name")
+    """Legacy per-match shots — use ``get_match_shots`` with home_team, away_team, season, player."""
+    home = args.get("home_team")
+    away = args.get("away_team")
     season = args.get("season")
-    league = args.get("league")
-    limit = int(args.get("limit", 100))
-
-    if db.table_empty("sofascore_match_shots"):
-        return missing_source_error(
-            "SofaScore shot map data",
-            "python -m collect_data --sofascore-matches-only",
+    if home and away and season:
+        return tool_get_match_shots(
+            {
+                "home_team": home,
+                "away_team": away,
+                "season": season,
+                "league": args.get("league"),
+                "player": args.get("name"),
+            }
         )
-
-    clauses = ["lower(player_name) LIKE ?"]
-    params: list[Any] = [f"%{name.lower()}%"]
-    if season:
-        clauses.append("season = ?")
-        params.append(season)
-    if league:
-        clauses.append("lower(league) LIKE ?")
-        params.append(f"%{league.lower()}%")
-
-    shots = db.query(
-        f"""
-        SELECT match_id, player_name, minute, shot_type, situation, body_part,
-               xg, xgot, player_x, player_y, goal_mouth_x, goal_mouth_y, league, season
-        FROM sofascore_match_shots
-        WHERE {' AND '.join(clauses)}
-        ORDER BY match_id DESC, minute DESC
-        LIMIT ?
-        """,
-        [*params, limit],
+    return generic_error(
+        "get_player_shot_map is deprecated. Use get_match_shots with home_team, away_team, season, and player.",
+        hint="Season-wide shot maps are not supported; specify one match.",
     )
-    if shots.empty:
-        return _player_not_found("shots for player", name)
-
-    profile = pd.DataFrame()
-    if not db.table_empty("player_shot_profile"):
-        profile = db.query(
-            f"""
-            SELECT * FROM player_shot_profile
-            WHERE {' AND '.join(clauses)}
-            ORDER BY season DESC
-            LIMIT 3
-            """,
-            params,
-        )
-
-    return {
-        "player": name,
-        "shots_returned": len(shots),
-        "shots": [_row_to_dict(r) for _, r in shots.iterrows()],
-        "season_profile": [_row_to_dict(r) for _, r in profile.iterrows()] if not profile.empty else [],
-    }

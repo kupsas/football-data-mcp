@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from collect_data.config import SEASONS, SOFASCORE_SEASONS, SOFASCORE_TARGET_LEAGUES
+from collect_data.config import SEASONS, SOFASCORE_SEASONS
 from collect_data.helpers import _silence_bota_noise, _ss_retry
 from collect_data.storage import RAW_DIR, repo_root, save_raw
 

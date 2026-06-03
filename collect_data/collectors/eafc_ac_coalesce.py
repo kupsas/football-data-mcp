@@ -13,7 +13,6 @@ import pandas as pd
 
 from collect_data.config import EAFC_OUTPUT_COLUMNS
 from collect_data.collectors.eafc import (
-    STAGING_DIR,
     _download_kaggle_file,
     _ensure_staging,
     _normalize_eafc_frame,
