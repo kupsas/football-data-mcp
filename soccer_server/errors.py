@@ -39,9 +39,9 @@ def not_found_error(entity: str, query: str) -> dict[str, Any]:
 def not_found_with_suggestions(
     entity: str,
     query: str,
-    suggestions: list[str],
+    suggestions: list[str] | list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """NOT_FOUND plus optional ``did_you_mean`` name list for fuzzy player search."""
+    """NOT_FOUND plus optional ``did_you_mean`` (names or name+team+league dicts)."""
     out = not_found_error(entity, query)
     if suggestions:
         out["did_you_mean"] = suggestions

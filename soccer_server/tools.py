@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from typing import Any
 
-import numpy as np
 import pandas as pd
 
 from collect_data.storage import freshness_summary, get_backend, manifest_summary
@@ -16,7 +15,21 @@ from soccer_server.data_loading import (
     _resolve_sofascore_match_id,
     _row_to_dict,
     _safe,
+    collapse_player_results,
+    filter_by_position_code,
+    is_valid_sort_value,
     suggest_similar_players,
+)
+from soccer_server.output_schema import (
+    eafc_grouped,
+    serialize_eafc_row,
+    serialize_player_row,
+)
+from soccer_server.position_config import (
+    default_sort,
+    headline_stats,
+    position_code_from_row,
+    resolve_position,
 )
 from soccer_server.errors import (
     generic_error,
@@ -44,71 +57,26 @@ def tool_get_player(args: dict) -> dict:
     season = args.get("season")
     league = args.get("league")
     team = args.get("team")
-    full_stats = args.get("full_stats", True)
+    breakdown = bool(args.get("breakdown", False))
 
     results = _filter(df, player=name, season=season, league=league, team=team)
     if results.empty:
         return _player_not_found("player", name, df)
 
     results = results.sort_values("season", ascending=False)
+    collapsed = collapse_player_results(results, breakdown=breakdown)
+    players = [serialize_player_row(row) for _, row in collapsed.iterrows()]
 
-    summary_cols = [
-        c
-        for c in [
-            "player",
-            "team",
-            "league",
-            "season",
-            "pos",
-            "age",
-            "nation",
-            "goals",
-            "assists",
-            "xg",
-            "xag",
-            "xg_source",
-            "xag_source",
-            "npxg",
-            "minutes",
-            "games",
-            "sofascore_rating",
-            "market_value_eur",
-            "contract_expiration",
-        ]
-        if c in results.columns
-    ]
-
-    if len(results) > 5 and not full_stats:
-        rows_out = []
-        for _, row in results[summary_cols].head(10).iterrows():
-            d = _row_to_dict(row)
-            ce = _clubelo_team_context(str(row["team"]) if "team" in row.index else None)
-            if ce:
-                d.update(ce)
-            rows_out.append(d)
-        return {
-            "count": len(results),
-            "note": "Multiple results. Narrow with season/league/team or set full_stats=true.",
-            "players": rows_out,
-        }
-
-    players = []
-    for _, row in results.head(5).iterrows():
-        d = _row_to_dict(row) if full_stats else _row_to_dict(row[summary_cols])
-        team_nm = row.get("team") if "team" in row.index else None
-        ce = _clubelo_team_context(str(team_nm) if team_nm is not None else None)
-        if ce:
-            d.update(ce)
-        players.append(d)
+    note = None
+    if breakdown and len(results) > len(collapsed):
+        note = "Per-competition breakdown. Omit breakdown for a single All Competitions row."
+    elif not breakdown and len(results) > 1:
+        note = "Collapsed to latest season All Competitions (or single row). Set breakdown=true for per-competition rows."
 
     return {
-        "count": len(results),
+        "count": len(players),
         "players": players,
-        "note": (
-            "Showing up to 5 rows. Specify season/league/team to filter."
-            if len(results) > 1
-            else None
-        ),
+        "note": note,
     }
 
 
@@ -117,82 +85,77 @@ def tool_scout_position(args: dict) -> dict:
     if df.empty:
         return no_data_error()
 
-    position = args.get("position", "FW")
+    position_raw = args.get("position", "F")
+    pos_code = resolve_position(str(position_raw))
+    if pos_code is None:
+        return invalid_param_value_error(
+            f"Unknown position {position_raw!r}. Use F, M, D, GK or aliases like forward, midfielder."
+        )
+
     league = args.get("league")
     season = args.get("season")
     sort_by = args.get("sort_by")
-    min_minutes = int(args.get("min_minutes", 900))
+    min_minutes = int(args.get("min_minutes", 270))
     max_age = args.get("max_age")
     max_value_eur = args.get("max_market_value_eur")
     limit = int(args.get("limit", 15))
 
-    results = _filter(df, position=position, league=league, season=season, min_minutes=min_minutes)
+    results = _filter(df, league=league, season=season, min_minutes=min_minutes)
+    results = filter_by_position_code(results, pos_code)
 
     if max_age and "age_num" in results.columns:
         results = results[results["age_num"].fillna(99) <= float(max_age)]
     if max_value_eur and "market_value_eur" in results.columns:
-        results = results[results["market_value_eur"].fillna(float("inf")) <= float(max_value_eur)]
+        mv = results["market_value_eur"]
+        valid_mv = mv.apply(is_valid_sort_value)
+        results = results[~valid_mv | (mv <= float(max_value_eur))]
 
     if results.empty:
         return generic_error("No players found for the given position and filters.")
 
     if not sort_by:
-        pos_up = position.upper()
-        if "GK" in pos_up:
-            sort_by = next(
-                (c for c in ["save_pct", "goals_against_per90", "clean_sheet_pct"] if c in results.columns),
-                None,
-            )
-        elif "CB" in pos_up or ("DF" in pos_up and "FW" not in pos_up and "MF" not in pos_up):
-            sort_by = next(
-                (c for c in ["tackles", "interceptions", "aerials_won_pct"] if c in results.columns),
-                None,
-            )
-        elif any(p in pos_up for p in ("MF", "DM", "CM")):
-            sort_by = next(
-                (c for c in ["progressive_passes", "key_passes", "xag"] if c in results.columns),
-                None,
-            )
+        sort_by = default_sort(pos_code)
+    if sort_by not in results.columns:
+        sort_by = next((c for c in headline_stats([pos_code]) if c in results.columns), None)
+
+    if sort_by and sort_by in results.columns:
+        sortable = results[results[sort_by].apply(is_valid_sort_value)]
+        if sortable.empty:
+            results = results.head(limit)
         else:
-            sort_by = next((c for c in ["goals", "xg", "xag"] if c in results.columns), None)
+            results = sortable.nlargest(limit, sort_by)
+    else:
+        results = results.head(limit)
 
-    if sort_by and sort_by not in results.columns:
-        candidates = [
-            c
-            for c in results.columns
-            if sort_by.lower() in c.lower() and results[c].dtype in (float, int, "float64", "int64")
-        ]
-        sort_by = candidates[0] if candidates else None
-
-    results = results.nlargest(limit, sort_by) if sort_by else results.head(limit)
-
-    base = ["player", "team", "league", "season", "pos", "age", "minutes"]
-    extra = [sort_by] if sort_by else []
-    extra += [
-        "goals",
-        "assists",
-        "xg",
-        "xag",
-        "npxg",
-        "sofascore_rating",
-        "market_value_eur",
-        "contract_expiration",
-    ]
-    seen: set[str] = set()
+    identity = ["player", "team", "league", "season", "pos"]
+    stat_cols = [c for c in headline_stats([pos_code]) if c in results.columns]
+    extra = ["market_value_eur", "contract_expiration"]
     show_cols: list[str] = []
-    for c in base + extra:
-        if c and c in results.columns and c not in seen:
+    seen: set[str] = set()
+    for c in identity + stat_cols + extra:
+        if c in results.columns and c not in seen:
             show_cols.append(c)
             seen.add(c)
 
     return {
-        "position": position,
+        "position": pos_code,
+        "position_query": position_raw,
         "sort_by": sort_by or "default",
         "league": league or "All",
         "season": season or "All",
         "count": len(results),
-        "players": [_row_to_dict(r) for _, r in results[show_cols].iterrows()],
+        "players": [serialize_player_row(r) for _, r in results[show_cols].iterrows()],
     }
+
+
+def _compare_subjects_from_args(args: dict) -> list[dict]:
+    """Normalize legacy ``names`` + global season vs per-subject ``subjects``."""
+    subjects = args.get("subjects")
+    if subjects:
+        return list(subjects)
+    names = args.get("names") or []
+    season = args.get("season")
+    return [{"name": n, "season": season} for n in names]
 
 
 def tool_compare_players(args: dict) -> dict:
@@ -200,201 +163,90 @@ def tool_compare_players(args: dict) -> dict:
     if df.empty:
         return no_data_error()
 
-    names = args.get("names", [])
-    season = args.get("season")
-    stats = args.get("stats") or [
-        "goals",
-        "assists",
-        "xg",
-        "xag",
-        "npxg",
-        "xg_overperformance",
-        "shots",
-        "key_passes",
-        "pass_completion_pct",
-        "progressive_passes",
-        "progressive_carries",
-        "tackles_won",
-        "interceptions",
-        "sca",
-        "gca",
-        "aerials_won_pct",
-        "sofascore_rating",
-        "minutes",
-        "games",
-        "market_value_eur",
-        "contract_expiration",
-    ]
+    subjects = _compare_subjects_from_args(args)
+    if not subjects:
+        return missing_param_error("subjects")
 
+    position_codes: list = []
     comparisons = []
-    for name in names:
-        results = _filter(df, player=name, season=season)
+
+    for sub in subjects:
+        name = sub.get("name") or sub.get("player")
+        if not name:
+            comparisons.append({"error_code": "INVALID_PARAM", "error": "Each subject needs a name."})
+            continue
+        results = _filter(
+            df,
+            player=name,
+            season=sub.get("season"),
+            league=sub.get("league"),
+            team=sub.get("team"),
+        )
         if results.empty:
             comparisons.append({"player": name, **_player_not_found("player", name, df)})
             continue
-        row = results.sort_values("season", ascending=False).iloc[0]
+        row = collapse_player_results(results.sort_values("season", ascending=False), breakdown=False).iloc[0]
+        code = position_code_from_row(row.get("pos"))
+        if code:
+            position_codes.append(code)
         d = {
             "player": row.get("player", name),
             "team": row.get("team"),
             "league": row.get("league"),
             "season": row.get("season"),
+            "pos": row.get("pos"),
         }
-        for stat in stats:
-            if stat in row.index:
-                d[stat] = _safe(row[stat])
         comparisons.append(d)
+
+    stat_cols = [c for c in headline_stats(position_codes) if c in df.columns]
+    stat_cols += [c for c in ("market_value_eur", "contract_expiration") if c in df.columns]
+
+    for i, sub in enumerate(subjects):
+        if i >= len(comparisons) or comparisons[i].get("error_code"):
+            continue
+        results = _filter(
+            df,
+            player=sub.get("name") or sub.get("player"),
+            season=sub.get("season"),
+            league=sub.get("league"),
+            team=sub.get("team"),
+        )
+        if results.empty:
+            continue
+        row = collapse_player_results(results.sort_values("season", ascending=False), breakdown=False).iloc[0]
+        for stat in stat_cols:
+            if stat in row.index:
+                comparisons[i][stat] = _safe(row[stat])
 
     return {"comparisons": comparisons}
 
 
-def tool_find_similar_players(args: dict) -> dict:
+def tool_get_eafc_player_attributes(args: dict) -> dict:
+    """EA FC (SoFIFA) attributes for one player — not season performance stats."""
     df = get_unified()
     if df.empty:
         return no_data_error()
 
     name = args.get("name", "")
-    season = args.get("season")
-    n_results = int(args.get("n", 10))
-    min_minutes = int(args.get("min_minutes", 900))
-    max_value_eur = args.get("max_market_value_eur")
-    same_league = bool(args.get("same_league", False))
-
-    target_rows = _filter(df, player=name, season=season)
-    if target_rows.empty:
+    team = args.get("team")
+    results = _filter(df, player=name, team=team)
+    if results.empty:
         return _player_not_found("player", name, df)
-    target = target_rows.sort_values("season", ascending=False).iloc[0]
 
-    preferred = [
-        "xg",
-        "npxg",
-        "xag",
-        "xg_chain",
-        "xg_buildup",
-        "shots",
-        "pass_completion_pct",
-        "progressive_passes",
-        "progressive_carries",
-        "tackles_won",
-        "interceptions",
-        "sca",
-        "gca",
-        "aerials_won_pct",
-        "key_passes",
-        "touches",
-    ]
-    exclude = {
-        "player",
-        "team",
-        "league",
-        "season",
-        "pos",
-        "age",
-        "nation",
-        "player_id",
-        "team_id",
-        "understat_id",
-        "tm_id",
-        "born",
-        "age_num",
-        "minutes",
-        "games",
-        "starts",
-        "ninety_s",
-        "market_value_eur",
-        "goals",
-        "assists",
-    }
-    stat_cols = [
-        c
-        for c in df.columns
-        if c not in exclude
-        and not c.startswith("_")
-        and df[c].dtype in (float, int, "float64", "int64")
-        and df[c].max() > 0
-    ]
-    stat_cols_use = [c for c in preferred if c in stat_cols]
-    stat_cols_use += [c for c in stat_cols if c not in stat_cols_use]
-    stat_cols_use = stat_cols_use[:15]
-
-    if not stat_cols_use:
-        return generic_error("No numeric stat columns found for comparison.")
-
-    pool = _filter(df, season=season, min_minutes=min_minutes)
-    if same_league and "league" in target.index:
-        pool = pool[pool["league"] == target["league"]]
-    pool = pool[~pool["_player_lower"].str.contains(name.lower(), na=False)]
-    if max_value_eur and "market_value_eur" in pool.columns:
-        pool = pool[pool["market_value_eur"].fillna(float("inf")) <= float(max_value_eur)]
-
-    target_vals = np.array([_safe(target.get(c, 0)) or 0 for c in stat_cols_use], dtype=float)
-    pool_vals = pool[stat_cols_use].fillna(0).values.astype(float)
-
-    stds = pool_vals.std(axis=0)
-    stds[stds == 0] = 1
-    target_norm = target_vals / stds
-    pool_norm = pool_vals / stds
-
-    a_norm = np.linalg.norm(target_norm)
-    if a_norm == 0:
-        return generic_error("Target player has no stat data for similarity calculation.")
-    b_norms = np.linalg.norm(pool_norm, axis=1)
-    b_norms[b_norms == 0] = 1
-    sims = (pool_norm @ target_norm) / (b_norms * a_norm)
-
-    pool = pool.copy()
-    pool["_similarity"] = sims
-    top = pool.nlargest(n_results, "_similarity")
-
-    cols = [
-        c
-        for c in [
-            "player",
-            "team",
-            "league",
-            "season",
-            "pos",
-            "goals",
-            "assists",
-            "xg",
-            "minutes",
-            "market_value_eur",
-            "_similarity",
-        ]
-        if c in top.columns
-    ]
-
-    return {
-        "target": f"{target.get('player')} ({target.get('team')}, {target.get('season')})",
-        "similar_players": [_row_to_dict(r) for _, r in top[cols].iterrows()],
-    }
-
-
-def tool_get_league_table(args: dict) -> dict:
-    league = args.get("league", "")
-    season = args.get("season", "2024-2025")
-    split = args.get("split", "overall")
-
-    if split not in ("overall", "home", "away"):
-        split = "overall"
-
-    slug = f"{league.replace(' ', '_')}__{season.replace('-', '_')}"
-    be = get_backend()
-    rel = f"raw/understat_league_table__{slug}__{split}.parquet"
-    if not be.exists_rel(rel):
-        available = be.list_raw_glob("understat_league_table__*.parquet")
-        err = missing_source_error(
-            f"League table for {league!r} {season} ({split})",
-            "python -m collect_data --understat-tables-only",
+    row = results.sort_values("season", ascending=False).iloc[0]
+    if pd.isna(row.get("eafc_overall_rating")) and pd.isna(row.get("eafc_id")):
+        return generic_error(
+            f"No EA FC attributes matched for {row.get('player', name)!r}.",
+            hint="Attributes are merged at build time from SoFIFA; not every player has a match.",
         )
-        err["available_files"] = available[:20]
-        return err
 
-    df = be.read_parquet_rel(rel)
+    flat = serialize_eafc_row(row)
     return {
-        "league": league,
-        "season": season,
-        "split": split,
-        "table": [_row_to_dict(r) for _, r in df.iterrows()],
+        "player": row.get("player", name),
+        "team": row.get("team"),
+        "season": row.get("season"),
+        "attributes": eafc_grouped(flat),
+        "attributes_flat": flat,
     }
 
 
@@ -602,10 +454,6 @@ def tool_get_club_elo(args: dict) -> dict:
             out["upcoming_fixtures_sample"] = [_row_to_dict(r) for _, r in hits.iterrows()]
         except Exception as e:
             out["fixtures_error"] = str(e)
-
-    globs = be.list_raw_glob("clubelo__global__*.parquet")
-    if globs:
-        out["global_ratings_file"] = sorted(globs)[-1]
 
     return out
 
@@ -977,57 +825,6 @@ def tool_compare_teams(args: dict) -> dict:
             comparisons.append(d)
 
     return {"comparisons": comparisons}
-
-
-def tool_search_matches(args: dict) -> dict:
-    """Search SofaScore matches by team, league, season; optional sort by total xG."""
-    team = args.get("team")
-    league = args.get("league")
-    season = args.get("season")
-    limit = int(args.get("limit", 20))
-    sort_by = (args.get("sort_by") or "xg_total").lower()
-
-    if db.table_empty("match_index"):
-        return missing_source_error(
-            "Match index (SofaScore team stats)",
-            "python -m collect_data --sofascore-matches-only",
-        )
-
-    clauses = ["1=1"]
-    params: list[Any] = []
-    if team:
-        t = f"%{team.lower()}%"
-        clauses.append("(lower(home_team) LIKE ? OR lower(away_team) LIKE ?)")
-        params.extend([t, t])
-    if league:
-        clauses.append("lower(league) LIKE ?")
-        params.append(f"%{league.lower()}%")
-    if season:
-        clauses.append("season = ?")
-        params.append(season)
-
-    order = "xg_home + xg_away DESC"
-    if sort_by == "shots":
-        order = "shots_home + shots_away DESC"
-    elif sort_by == "possession":
-        order = "GREATEST(possession_home, possession_away) DESC"
-
-    rows = db.query(
-        f"""
-        SELECT *,
-               COALESCE(xg_home, 0) + COALESCE(xg_away, 0) AS xg_total
-        FROM match_index
-        WHERE {' AND '.join(clauses)}
-        ORDER BY {order}
-        LIMIT ?
-        """,
-        [*params, limit],
-    )
-
-    return {
-        "count": len(rows),
-        "matches": [_row_to_dict(r) for _, r in rows.iterrows()],
-    }
 
 
 def tool_get_player_shot_map(args: dict) -> dict:

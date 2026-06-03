@@ -59,24 +59,20 @@ Market value and contract data are most complete for the eight main domestic lea
 
 ---
 
-## The 16 tools
+## The 11 tools
 
-Once connected, Claude can answer questions using **16 built-in tools**.
+Once connected, Claude can answer questions using **11 built-in tools** (leaner responses; pass `team` with player names when names collide).
 
 ### Season-level player data
 
 | Tool | What you can ask |
 |------|-----------------|
-| `get_player` | "Show me everything on Bukayo Saka" |
-| `scout_position` | "Top 10 forwards in the Bundesliga this season by xG" |
-| `compare_players` | "Compare Salah and Son across all stats" |
-| `find_similar_players` | "Find players similar to Bellingham under €80m" |
-| `get_league_table` | "xG league table for Serie A, home games only" (top five leagues) |
-| `get_match` | Shot map and line-ups for a specific match (top five leagues) |
-| `get_sofascore_match` | Deep stats for one fixture — players, teams, shots |
-| `get_club_elo` | "How strong is Real Madrid right now?" |
-| `get_player_history` | Per-match form (xG, goals, assists) from Understat; TM value/contract via `get_player` |
-| `data_status` | What data you have loaded and how complete it is |
+| `get_player` | "Show me Salah's season stats" (defaults to All Competitions row) |
+| `get_eafc_player_attributes` | "What are Saka's EA FC pace and shooting ratings?" |
+| `scout_position` | "Top 10 forwards in the Bundesliga by goals" (use position codes F/M/D/GK) |
+| `compare_players` | "Compare Salah 2024-25 vs Haaland 2025-26" (per-player season in `subjects`) |
+| `get_team_stats` | "Arsenal's average xG for and against this season" |
+| `compare_teams` | "Compare Liverpool and Man City on xG and possession" |
 
 ### Match-by-match analytics
 
@@ -84,18 +80,17 @@ Requires match data to be collected first. Works across all 10 leagues.
 
 | Tool | What you can ask |
 |------|-----------------|
+| `get_match` | Shot map and line-ups for a specific match (top five leagues, by match_id) |
+| `get_sofascore_match` | Deep stats for one fixture — players, teams, shots |
+| `get_player_history` | Per-match form (xG, goals, assists) from Understat; TM value/contract via `get_player` |
 | `get_player_match_log` | "Salah's last 10 Premier League matches with ratings and xG" |
-| `get_player_form` | "Haaland's average rating and xG per 90 over recent games" |
-| `get_team_stats` | "Arsenal's average xG for and against this season" |
-| `compare_teams` | "Compare Liverpool and Man City on xG and possession" |
-| `search_matches` | "High-xG Premier League games this season" |
 | `get_player_shot_map` | "Shot locations and xG for Kane in the Bundesliga" |
 
 ---
 
 ## Setup
 
-Everything runs on your computer: download the stats, then connect Claude Desktop or Cursor so it can answer questions using the **16 tools**.
+Everything runs on your computer: download the stats, then connect Claude Desktop or Cursor so it can answer questions using the **11 tools**.
 
 ### 1. Install
 
@@ -176,7 +171,7 @@ If the app cannot find `soccer-mcp`, use the full path from `which soccer-mcp` a
 "args": ["-m", "soccer_server"]
 ```
 
-**Quit and reopen** Claude or Cursor after saving. You should see all **16 tools** after step 2 has finished downloading data.
+**Quit and reopen** Claude or Cursor after saving. You should see all **11 tools** after step 2 has finished downloading data.
 
 <!--
 ### Hosted service (coming later) — `mcp.kupsas.com`
@@ -225,7 +220,7 @@ Edit `~/.cursor/mcp.json` (or `.cursor/mcp.json` in a repo):
 }
 ```
 
-Restart Cursor → **Settings → MCP** should show **connected** and list tools. In **Agent** chat, name tools explicitly when needed, e.g. *“Use the get_league_table MCP tool for England Premier League 2024-2025.”*
+Restart Cursor → **Settings → MCP** should show **connected** and list tools. In **Agent** chat, name tools explicitly when needed, e.g. *“Use the scout_position MCP tool for forwards in England Premier League 2024-2025.”*
 
 #### Claude Desktop (requires `mcp-remote` bridge)
 
