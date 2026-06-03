@@ -550,6 +550,7 @@ def tool_data_status(args: dict) -> dict:
             be.list_raw_glob("sofascore_match_player_stats__*.parquet")
         ),
         "sofascore_match_momentum": len(be.list_raw_glob("sofascore_match_momentum__*.parquet")),
+        "sofascore_match_info": len(be.list_raw_glob("sofascore_match_info__*.parquet")),
         "clubelo_global": len(be.list_raw_glob("clubelo__global__*.parquet")),
         "clubelo_fixtures": len(be.list_raw_glob("clubelo__fixtures__*.parquet")),
         "transfermarkt_profiles": len(be.list_raw_glob("transfermarkt__*.parquet")),
