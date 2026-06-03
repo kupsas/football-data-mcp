@@ -268,3 +268,36 @@ def sofa_match_checkpoint_flush(
         )
     except Exception as exc:
         log.warning(f"  ⚠️  Checkpoint flush failed: {exc}")
+
+
+def understat_match_checkpoint_flush(
+    slug: str,
+    done_ids: set[int],
+    all_shots: list,
+    all_rosters: list,
+    info_df: pd.DataFrame | None,
+    p_shots: Path,
+    p_rosters: Path,
+    p_info: Path,
+    p_ckpt: Path,
+    *,
+    last_match_date: str | None = None,
+    total_finished: int | None = None,
+) -> None:
+    """
+    Flush accumulated Understat match shots/rosters to parquet and write checkpoint JSON.
+    """
+    try:
+        if all_shots:
+            pd.concat(all_shots, ignore_index=True).to_parquet(p_shots, index=False)
+        if all_rosters:
+            pd.concat(all_rosters, ignore_index=True).to_parquet(p_rosters, index=False)
+        if info_df is not None and not info_df.empty:
+            info_df.to_parquet(p_info, index=False)
+        CheckpointTracker(slug, p_ckpt).write(
+            done_ids,
+            last_match_date=last_match_date,
+            total_finished=total_finished,
+        )
+    except Exception as exc:
+        log.warning(f"  ⚠️  Understat checkpoint flush failed: {exc}")

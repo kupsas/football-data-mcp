@@ -18,6 +18,7 @@ data/
 # Static FM / reference catalogues (small JSON — safe to commit)
 !data/reference/
 !data/reference/**
+MCP_TOOL_OBSERVATIONS.md
 
 #Ignore environment files
 .env

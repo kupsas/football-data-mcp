@@ -10,6 +10,7 @@ from collect_data.collectors.capology import collect_capology
 from collect_data.collectors.clubelo import collect_clubelo
 from collect_data.collectors.sofascore import collect_sofascore
 from collect_data.collectors.eafc import collect_eafc
+from collect_data.collectors.sofascore_match_info import collect_sofascore_match_info
 from collect_data.collectors.sofascore_matches import collect_sofascore_matches
 from collect_data.collectors.sofascore_positions import collect_sofascore_positions
 from collect_data.collectors.transfermarkt import collect_transfermarkt
@@ -37,9 +38,15 @@ def main() -> None:
     p.add_argument("--understat-only",          action="store_true", help="Run old Understat season stats only")
     p.add_argument("--understat-tables-only",   action="store_true", help="Run Understat league tables only (fast)")
     p.add_argument("--understat-matches-only",  action="store_true", help="Run Understat match shots + rosters only (~90 min)")
+    p.add_argument("--force-understat-matches", action="store_true",
+                   help="Re-fetch Understat match parquets even if shots+rosters exist")
     p.add_argument("--sofascore-only",          action="store_true")
     p.add_argument("--sofascore-matches-only",  action="store_true",
                    help="SofaScore per-match shots / team / player / momentum only (~hours)")
+    p.add_argument("--sofascore-metadata-only", action="store_true",
+                   help="SofaScore match metadata only (date, round, final score; fast fixture-list fetch)")
+    p.add_argument("--force-sofascore-metadata", action="store_true",
+                   help="Re-fetch SofaScore match metadata even if parquet exists")
     p.add_argument("--clubelo-only",            action="store_true",
                    help="ClubElo global ratings + fixtures (HTTP, seconds)")
     p.add_argument("--clubelo-date",            type=str, default=None,
@@ -92,6 +99,7 @@ def main() -> None:
         ("understat_matches", args.understat_matches_only),
         ("sofascore",         args.sofascore_only),
         ("sofascore_matches", args.sofascore_matches_only),
+        ("sofascore_metadata", args.sofascore_metadata_only),
         ("clubelo",           args.clubelo_only),
         ("transfermarkt",     args.transfermarkt_only),
         ("capology",          args.capology_only),
@@ -127,7 +135,12 @@ def main() -> None:
 
         if _run("understat_matches"):
             print("── Understat match shots + rosters (Big 5) ─────────────────────────")
-            collect_understat_matches(leagues=leagues, seasons=seasons, sleep=args.sleep)
+            collect_understat_matches(
+                leagues=leagues,
+                seasons=seasons,
+                sleep=args.sleep,
+                force=args.force_understat_matches,
+            )
             print()
 
         if _run("sofascore"):
@@ -143,6 +156,15 @@ def main() -> None:
                 and not args.no_sofascore
             )
         )
+        if _run("sofascore_metadata"):
+            print("── SofaScore match metadata (date, round, final score) ─────────────")
+            collect_sofascore_match_info(
+                leagues=leagues,
+                seasons=seasons,
+                force=args.force_sofascore_metadata,
+            )
+            print()
+
         if run_sofascore_matches:
             print("── SofaScore per-match (shots, team stats, player stats, momentum) ─")
             pw = max(1, int(args.parallel))
@@ -199,7 +221,7 @@ def main() -> None:
 
     supplementary_only = active_only in (
         "understat_tables", "understat_matches", "transfermarkt", "capology",
-        "sofascore_matches", "clubelo", "eafc", "sofascore_positions",
+        "sofascore_matches", "sofascore_metadata", "clubelo", "eafc", "sofascore_positions",
     )
     if not supplementary_only:
         print("── Building unified Parquet ─────────────────────────────────────────")
