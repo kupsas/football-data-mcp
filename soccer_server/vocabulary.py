@@ -27,6 +27,15 @@ Always narrow queries by season and/or league/team. Do not request whole dataset
 Prefer ``get_player`` for one player's season stats (defaults to All Competitions row).
 Use ``get_eafc_player_attributes`` for EA FC game ratings/traits, not ``get_player``.
 
+Match tools (10 total — pick the right axis):
+- ``get_match``: lean overview for one fixture (home_team + away_team + season).
+- ``get_match_player_stats``: ALL players in ONE match (match-centric).
+- ``get_player_match_stats``: ONE player over a WINDOW of matches — requires match_days OR start_date+end_date.
+- ``get_match_shots``: shots for one match; optional ``player`` filter.
+
+Team tools: ``get_team_stats`` / ``compare_teams`` default to All Competitions when available.
+``points`` is null on All Competitions rows (competition-specific).
+
 Sortable stats for scout_position (``sort_by``): {", ".join(SORTABLE_STATS)}.
 A value of -1 means the stat was not collected for that row — not a real zero.
 """

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pandas as pd
 
-from soccer_server.data_loading import _row_to_dict, _safe
+from soccer_server.data_loading import _safe
 
 # EAFC attributes live in a dedicated tool, not season stat rows.
 EAFC_PREFIX = "eafc_"
@@ -134,6 +134,110 @@ def serialize_eafc_row(row: pd.Series) -> dict:
                 out[k] = _safe(v)
         else:
             out[k] = _safe(v)
+    return out
+
+
+# Headline team-match stats exposed on lean ``get_match`` (§2.6).
+TEAM_MATCH_STAT_KEYS: tuple[str, ...] = (
+    "ball_possession",
+    "expected_goals",
+    "big_chances",
+    "total_shots",
+    "goalkeeper_saves",
+)
+
+TEAM_SEASON_STANDINGS_KEYS: tuple[str, ...] = (
+    "matches",
+    "wins",
+    "draws",
+    "losses",
+    "goals_for",
+    "goals_against",
+    "goal_difference",
+    "points",
+)
+
+TEAM_SEASON_AVG_KEYS: tuple[str, ...] = (
+    "avg_xg_for",
+    "avg_xg_against",
+    "avg_possession",
+    "avg_shots",
+    "avg_big_chances_for",
+    "home_avg_xg_for",
+    "away_avg_xg_for",
+)
+
+SHOT_NATIVE_PRECISION_KEYS: frozenset[str] = frozenset(
+    {"xg", "xgot", "player_x", "player_y", "goal_mouth_x", "goal_mouth_y"}
+)
+
+MATCH_INTERNAL_DROP: frozenset[str] = frozenset(
+    {"team_id", "player_id", "substitute", "is_home"}
+)
+
+
+def _safe_shot_value(key: str, v: object) -> object:
+    if key in SHOT_NATIVE_PRECISION_KEYS:
+        if v is None or (isinstance(v, float) and pd.isna(v)):
+            return None
+        if isinstance(v, (int, float)):
+            return float(v)
+        return v
+    return _safe(v)
+
+
+def serialize_team_season_row(row: pd.Series) -> dict:
+    """Team-season block: standings + SofaScore season averages."""
+    keep = (
+        ("team", "league", "season")
+        + TEAM_SEASON_STANDINGS_KEYS
+        + TEAM_SEASON_AVG_KEYS
+    )
+    out: dict = {}
+    for k in keep:
+        if k in row.index:
+            out[k] = _safe(row[k])
+    return out
+
+
+def serialize_team_match_row(row: pd.Series) -> dict:
+    """One team's curated ALL-period match stats."""
+    out: dict = {"team": row.get("team"), "is_home": row.get("is_home")}
+    for k in TEAM_MATCH_STAT_KEYS:
+        if k in row.index:
+            out[k] = _safe(row[k])
+    return out
+
+
+def serialize_shot_row(row: pd.Series) -> dict:
+    """Shot row; xG and coordinates keep native precision (§1.4)."""
+    keys = (
+        "shot_id",
+        "match_id",
+        "player_name",
+        "is_home",
+        "minute",
+        "shot_type",
+        "situation",
+        "body_part",
+        "xg",
+        "xgot",
+        "player_x",
+        "player_y",
+        "goal_mouth_x",
+        "goal_mouth_y",
+    )
+    return {k: _safe_shot_value(k, row[k]) for k in keys if k in row.index}
+
+
+def serialize_player_match_row(row: pd.Series) -> dict:
+    """Curated per-player match stat row (unified_player_match)."""
+    drop = STAT_DROP_KEYS | MATCH_INTERNAL_DROP
+    out: dict = {}
+    for k, v in row.items():
+        if k.startswith("_") or k in drop:
+            continue
+        out[k] = _safe(v)
     return out
 
 

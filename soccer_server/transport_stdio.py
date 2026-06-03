@@ -65,7 +65,7 @@ def handle_request(req: dict):
             {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "soccer-data", "version": "3.3"},
+                "serverInfo": {"name": "soccer-data", "version": "3.4"},
                 "instructions": MCP_INSTRUCTIONS,
             },
         )
