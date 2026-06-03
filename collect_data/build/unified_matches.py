@@ -91,9 +91,17 @@ def _join_match_info(df: pd.DataFrame, info: pd.DataFrame) -> pd.DataFrame:
     ]
     meta = info[meta_cols + ["league", "season"]].drop_duplicates(subset=["match_id"])
     join_keys = ["match_id", "league", "season"]
-    if all(k in df.columns for k in join_keys):
-        return df.merge(meta, on=join_keys, how="left")
-    return df.merge(meta.drop(columns=["league", "season"], errors="ignore"), on="match_id", how="left")
+    # Drop fixture columns already on df (e.g. team-match pivot) so merge does not
+    # create home_team_x / home_team_y duplicates.
+    overlap = [c for c in meta_cols if c in df.columns and c != "match_id"]
+    base = df.drop(columns=overlap, errors="ignore")
+    if all(k in base.columns for k in join_keys):
+        return base.merge(meta, on=join_keys, how="left")
+    return base.merge(
+        meta.drop(columns=["league", "season"], errors="ignore"),
+        on="match_id",
+        how="left",
+    )
 
 
 def _drop_understat_only(df: pd.DataFrame) -> pd.DataFrame:

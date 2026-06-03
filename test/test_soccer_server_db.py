@@ -12,7 +12,7 @@ from soccer_server.registry import TOOLS
 from soccer_server.tools import (
     tool_data_status,
     tool_get_player,
-    tool_get_player_match_log,
+    tool_get_player_match_stats,
 )
 
 
@@ -28,14 +28,20 @@ def test_init_db_registers_unified(duckdb_ready: None) -> None:
     assert int(n) >= 0
 
 
-def test_player_match_log_salah(duckdb_ready: None) -> None:
-    if db.table_empty("player_match_log"):
-        pytest.skip("No SofaScore match player data")
-    out = tool_get_player_match_log(
-        {"name": "Mohamed Salah", "season": "2024-2025", "limit": 5}
+def test_player_match_stats_salah(duckdb_ready: None) -> None:
+    if db.table_empty("unified_player_match"):
+        pytest.skip("No unified player match data")
+    out = tool_get_player_match_stats(
+        {
+            "name": "Mohamed Salah",
+            "season": "2024-2025",
+            "start_date": "2024-08-01",
+            "end_date": "2025-06-30",
+            "limit": 5,
+        }
     )
-    assert "match_log" in out
-    assert out["matches_returned"] > 0
+    assert "matches" in out or "summary" in out
+    assert out.get("error_code") is None
 
 
 @patch("soccer_server.tools.get_backend")
@@ -72,10 +78,12 @@ def test_tool_data_status_includes_duckdb_fields(
 
 def test_registry_has_match_tools() -> None:
     for name in (
-        "get_player_match_log",
+        "get_player_match_stats",
+        "get_match",
+        "get_match_player_stats",
+        "get_match_shots",
         "get_team_stats",
         "compare_teams",
-        "get_player_shot_map",
         "get_eafc_player_attributes",
     ):
         assert name in TOOLS

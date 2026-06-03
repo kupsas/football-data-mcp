@@ -72,13 +72,17 @@ def test_removed_tools_not_in_registry() -> None:
         "data_status",
         "get_player_form",
         "search_matches",
+        "get_sofascore_match",
+        "get_player_history",
+        "get_player_match_log",
+        "get_player_shot_map",
     ):
         assert name not in TOOLS
 
 
 def test_registry_has_pr1_tools() -> None:
     assert "get_eafc_player_attributes" in TOOLS
-    assert len(TOOLS) == 11
+    assert len(TOOLS) == 10
 
 
 def test_collapse_all_competitions() -> None:

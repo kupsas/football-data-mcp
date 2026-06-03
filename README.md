@@ -59,9 +59,9 @@ Market value and contract data are most complete for the eight main domestic lea
 
 ---
 
-## The 11 tools
+## The 10 tools
 
-Once connected, Claude can answer questions using **11 built-in tools** (leaner responses; pass `team` with player names when names collide).
+Once connected, Claude can answer questions using **10 built-in tools** (leaner responses; pass `team` with player names when names collide).
 
 ### Season-level player data
 
@@ -71,26 +71,25 @@ Once connected, Claude can answer questions using **11 built-in tools** (leaner 
 | `get_eafc_player_attributes` | "What are Saka's EA FC pace and shooting ratings?" |
 | `scout_position` | "Top 10 forwards in the Bundesliga by goals" (use position codes F/M/D/GK) |
 | `compare_players` | "Compare Salah 2024-25 vs Haaland 2025-26" (per-player season in `subjects`) |
-| `get_team_stats` | "Arsenal's average xG for and against this season" |
-| `compare_teams` | "Compare Liverpool and Man City on xG and possession" |
+| `get_team_stats` | "Arsenal's league table and average xG this season" (defaults to All Competitions) |
+| `compare_teams` | "Compare Liverpool and Man City on standings and xG" (each team can use a different season) |
 
 ### Match-by-match analytics
 
-Requires match data to be collected first. Works across all 10 leagues.
+Requires match data to be collected first. Works across all 10 leagues. Resolve fixtures with **home team + away team + season** (optional league).
 
 | Tool | What you can ask |
 |------|-----------------|
-| `get_match` | Shot map and line-ups for a specific match (top five leagues, by match_id) |
-| `get_sofascore_match` | Deep stats for one fixture — players, teams, shots |
-| `get_player_history` | Per-match form (xG, goals, assists) from Understat; TM value/contract via `get_player` |
-| `get_player_match_log` | "Salah's last 10 Premier League matches with ratings and xG" |
-| `get_player_shot_map` | "Shot locations and xG for Kane in the Bundesliga" |
+| `get_match` | Lean overview: score, possession, xG, shots, big chances for one fixture |
+| `get_match_player_stats` | **All players** in one match — ratings, goals, xG per player |
+| `get_player_match_stats` | **One player** over a date range or matchdays — pass `start_date`/`end_date` or `match_days`; optional `include_summary` for form aggregates |
+| `get_match_shots` | Shot map for a match; add `player` to filter to one player's shots |
 
 ---
 
 ## Setup
 
-Everything runs on your computer: download the stats, then connect Claude Desktop or Cursor so it can answer questions using the **11 tools**.
+Everything runs on your computer: download the stats, then connect Claude Desktop or Cursor so it can answer questions using the **10 tools**.
 
 ### 1. Install
 
@@ -171,7 +170,7 @@ If the app cannot find `soccer-mcp`, use the full path from `which soccer-mcp` a
 "args": ["-m", "soccer_server"]
 ```
 
-**Quit and reopen** Claude or Cursor after saving. You should see all **11 tools** after step 2 has finished downloading data.
+**Quit and reopen** Claude or Cursor after saving. You should see all **10 tools** after step 2 has finished downloading data.
 
 <!--
 ### Hosted service (coming later) — `mcp.kupsas.com`

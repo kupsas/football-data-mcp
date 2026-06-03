@@ -289,13 +289,84 @@ def _clubelo_team_context(team_name: str | None) -> dict | None:
         return None
 
 
+def collapse_team_season_results(results: pd.DataFrame, *, breakdown: bool) -> pd.DataFrame:
+    """
+    Default: one row — latest season's All Competitions when present (§2.13).
+    With ``breakdown=true``, return all competition rows (newest season first).
+    """
+    if breakdown or results.empty:
+        return results.sort_values(["season", "league"], ascending=[False, True])
+    latest_season = results.sort_values("season", ascending=False)["season"].iloc[0]
+    season_rows = results[results["season"] == latest_season]
+    if "league" in season_rows.columns and (season_rows["league"] == SEASON_TOTAL_LEAGUE).any():
+        return season_rows[season_rows["league"] == SEASON_TOTAL_LEAGUE].head(1)
+    return season_rows.head(1)
+
+
+def resolve_unified_match_id(
+    home: str,
+    away: str,
+    *,
+    league: str | None = None,
+    season: str | None = None,
+    match_id: int | None = None,
+) -> int | None:
+    """Resolve SofaScore ``match_id`` from fixture names via ``unified_team_match`` (§1.12)."""
+    if match_id is not None:
+        return int(match_id)
+    if db.table_empty("unified_team_match"):
+        return _resolve_sofascore_match_id(home, away, league, season)
+
+    clauses = ["upper(CAST(period AS VARCHAR)) = 'ALL'"]
+    params: list[Any] = []
+    if league:
+        clauses.append("lower(league) LIKE ?")
+        params.append(f"%{league.lower()}%")
+    if season:
+        clauses.append("season = ?")
+        params.append(season)
+    sql = f"""
+        SELECT DISTINCT match_id, home_team, away_team
+        FROM unified_team_match
+        WHERE {' AND '.join(clauses)}
+    """
+    sub = db.query(sql, params)
+    if sub.empty:
+        return _resolve_sofascore_match_id(home, away, league, season)
+
+    try:
+        from rapidfuzz import fuzz
+
+        best_mid: int | None = None
+        best = -1.0
+        for mid in sub["match_id"].dropna().unique():
+            chunk = sub[sub["match_id"] == mid].head(1)
+            if chunk.empty:
+                continue
+            r = chunk.iloc[0]
+            h, a = str(r.get("home_team", "")), str(r.get("away_team", ""))
+            s = fuzz.WRatio(home.lower(), h.lower()) + fuzz.WRatio(away.lower(), a.lower())
+            if s > best:
+                best = s
+                best_mid = int(mid)
+        return best_mid if best >= 160 else None
+    except ImportError:
+        for mid in sub["match_id"].dropna().unique():
+            chunk = sub[sub["match_id"] == mid].head(1)
+            r = chunk.iloc[0]
+            h, a = str(r.get("home_team", "")).lower(), str(r.get("away_team", "")).lower()
+            if home.lower() in h and away.lower() in a:
+                return int(mid)
+        return None
+
+
 def _resolve_sofascore_match_id(
     home: str,
     away: str,
     league: str | None = None,
     season: str | None = None,
 ) -> int | None:
-    """Find SofaScore match_id from team names using DuckDB match_index / team stats."""
+    """Find SofaScore match_id from team names using legacy ``sofascore_match_team_stats``."""
     if db.table_empty("sofascore_match_team_stats"):
         return None
 
